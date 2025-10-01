@@ -27,6 +27,7 @@ type CloneOptions struct {
 	GitArgs      []string
 	Repository   string
 	UpstreamName string
+	NoUpstream   bool
 }
 
 func NewCmdClone(f *cmdutil.Factory, runF func(*CloneOptions) error) *cobra.Command {
@@ -40,7 +41,7 @@ func NewCmdClone(f *cmdutil.Factory, runF func(*CloneOptions) error) *cobra.Comm
 	cmd := &cobra.Command{
 		DisableFlagsInUseLine: true,
 
-		Use:   "clone <repository> [<directory>] [-- <gitflags>...]",
+		Use:   "clone <repository> [<directory>] [flags] [-- <gitflags>...]",
 		Args:  cmdutil.MinimumArgs(1, "cannot clone: repository argument required"),
 		Short: "Clone a repository locally",
 		Long: heredoc.Docf(`
@@ -54,12 +55,11 @@ func NewCmdClone(f *cmdutil.Factory, runF func(*CloneOptions) error) *cobra.Comm
 			chosen from your configuration, which can be checked via %[1]sgh config get git_protocol%[1]s. If the protocol
 			scheme is provided, the repository will be cloned using the specified protocol.
 
-			If the repository is a fork, its parent repository will be added as an additional
-			git remote called %[1]supstream%[1]s. The remote name can be configured using %[1]s--upstream-remote-name%[1]s.
-			The %[1]s--upstream-remote-name%[1]s option supports an %[1]s@owner%[1]s value which will name
-			the remote after the owner of the parent repository.
+			If the repository is a fork, its parent repository will be added as an additional git remote named
+			%[1]supstream%[1]s and set as the default remote unless %[1]s--no-upstream%[1]s flag is specified.
 
-			If the repository is a fork, its parent repository will be set as the default remote repository.
+			The remote name can be configured using the %[1]s--upstream-remote-name%[1]s flag, which supports
+			the %[1]s@owner%[1]s syntax to name it after the owner of the parent repository.
 		`, "`"),
 		Example: heredoc.Doc(`
 			# Clone a repository from a specific org
@@ -77,8 +77,19 @@ func NewCmdClone(f *cmdutil.Factory, runF func(*CloneOptions) error) *cobra.Comm
 
 			# Clone a repository with additional git clone flags
 			$ gh repo clone cli/cli -- --depth=1
+
+			# Clone a forked repository without the upstream remote
+			$ gh repo clone myuser/cli --no-upstream
 		`),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := cmdutil.MutuallyExclusive(
+				"specify only one of `--upstream-remote-name` or `--no-upstream`",
+				cmd.Flags().Changed("upstream-remote-name") && opts.UpstreamName != "",
+				opts.NoUpstream,
+			); err != nil {
+				return err
+			}
+
 			opts.Repository = args[0]
 			opts.GitArgs = args[1:]
 
@@ -91,6 +102,7 @@ func NewCmdClone(f *cmdutil.Factory, runF func(*CloneOptions) error) *cobra.Comm
 	}
 
 	cmd.Flags().StringVarP(&opts.UpstreamName, "upstream-remote-name", "u", "upstream", "Upstream remote name when cloning a fork")
+	cmd.Flags().BoolVar(&opts.NoUpstream, "no-upstream", false, "Do not set/fetch upstream remote when cloning a fork")
 	cmd.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
 		if err == pflag.ErrHelp {
 			return err
@@ -186,7 +198,7 @@ func cloneRun(opts *CloneOptions) error {
 	}
 
 	// If the repo is a fork, add the parent as an upstream remote and set the parent as the default repo.
-	if canonicalRepo.Parent != nil {
+	if !opts.NoUpstream && canonicalRepo.Parent != nil {
 		protocol := cfg.GitProtocol(canonicalRepo.Parent.RepoHost()).Value
 		upstreamURL := ghrepo.FormatRemoteURL(canonicalRepo.Parent, protocol)
 
@@ -202,6 +214,11 @@ func cloneRun(opts *CloneOptions) error {
 			return err
 		}
 
+		connectedToTerminal := opts.IO.IsStdoutTTY()
+		if connectedToTerminal {
+			fmt.Fprintf(opts.IO.ErrOut, "Fetching %s as %s\n", upstreamName, ghrepo.FullName(canonicalRepo.Parent))
+		}
+
 		if err := gc.Fetch(ctx, upstreamName, ""); err != nil {
 			return err
 		}
@@ -214,7 +231,6 @@ func cloneRun(opts *CloneOptions) error {
 			return err
 		}
 
-		connectedToTerminal := opts.IO.IsStdoutTTY()
 		if connectedToTerminal {
 			cs := opts.IO.ColorScheme()
 			fmt.Fprintf(opts.IO.ErrOut, "%s Repository %s set as the default repository. To learn more about the default repository, run: gh repo set-default --help\n", cs.WarningIcon(), cs.Bold(ghrepo.FullName(canonicalRepo.Parent)))
